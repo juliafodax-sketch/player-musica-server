@@ -12,6 +12,13 @@
  *   OWNER_PASS    senha da conta exclusiva (defina no Render, nunca no codigo)
  *   APK_VERSION_CODE / APK_VERSION_NAME / APK_URL  atualizacao do app
  *   APK_NOTES / APK_COMING_SOON  novidades e em breve (separados por |)
+ *
+ * Publicacao pelo app (v24): POST /admin/publish, so com o token da
+ * conta exclusiva (role owner). O APK e o anuncio ficam guardados
+ * (UPDATE_DIR/update.apk + campo update no data.json) e o /version
+ * passa a anunciar essa versao, com apkUrl /apk servido daqui.
+ * Sem publicacao (ou se o arquivo sumiu num restart do plano gratis),
+ * o /version volta pras variaveis APK_* acima.
  */
 
 const http = require('node:http');
@@ -25,6 +32,10 @@ const DATA_FILE = path.resolve(process.env.DATA_FILE || path.join(__dirname, 'da
 const FILES_DIR = path.resolve(process.env.FILES_DIR || path.join(__dirname, 'files'));
 const MAX_JSON_BYTES = 64 * 1024;
 const MAX_MUSIC_BYTES = 30 * 1024 * 1024;
+const MAX_APK_BYTES = 50 * 1024 * 1024;
+const UPDATE_DIR = path.resolve(
+  process.env.UPDATE_DIR || path.join(path.dirname(DATA_FILE), 'update'));
+const UPDATE_APK = path.join(UPDATE_DIR, 'update.apk');
 const TOKEN_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 
 const RESERVED = new Set([
@@ -35,7 +46,7 @@ const RESERVED = new Set([
 // ---------------------------------------------------------------- dados
 
 function emptyData() {
-  return { users: [], requests: [], friendships: [], messages: [], files: [] };
+  return { users: [], requests: [], friendships: [], messages: [], files: [], update: null };
 }
 
 function loadData() {
@@ -45,6 +56,7 @@ function loadData() {
     for (const k of ['requests', 'friendships', 'messages', 'files']) {
       if (!Array.isArray(parsed[k])) parsed[k] = [];
     }
+    if (!parsed.update || typeof parsed.update !== 'object') parsed.update = null;
     return parsed;
   } catch (err) {
     if (err.code !== 'ENOENT') {
@@ -191,6 +203,61 @@ function areFriends(a, b) {
     (f) => (f.a === a && f.b === b) || (f.a === b && f.b === a));
 }
 
+// ---------------------------------------------------------------- atualizacao publicada
+
+function splitList(v) {
+  return String(v || '').split(/\r?\n|\|/).map((x) => x.trim()).filter(Boolean)
+    .map((x) => x.slice(0, 200)).slice(0, 12);
+}
+
+// Anuncio publicado pelo dono, so se o arquivo ainda estiver no disco.
+// No plano gratis o disco e temporario: se sumiu, volta pras variaveis.
+function publishedUpdate() {
+  const u = data.update;
+  if (!u || !(Number(u.versionCode) > 0)) return null;
+  try {
+    if (!fs.existsSync(UPDATE_APK) || fs.statSync(UPDATE_APK).size === 0) return null;
+  } catch (e) { return null; }
+  return u;
+}
+
+function versionPayload() {
+  const pub = publishedUpdate();
+  if (pub) {
+    return {
+      ok: true,
+      versionCode: Number(pub.versionCode),
+      versionName: String(pub.versionName || pub.versionCode + '.0'),
+      apkUrl: '/apk',
+      notes: Array.isArray(pub.notes) ? pub.notes : [],
+      comingSoon: Array.isArray(pub.comingSoon) ? pub.comingSoon : [],
+      published: true,
+    };
+  }
+  const splitNotes = (v, fallback) => {
+    const list = splitList(v);
+    return list.length ? list : fallback;
+  };
+  return {
+    ok: true,
+    versionCode: Number(process.env.APK_VERSION_CODE || 22),
+    versionName: process.env.APK_VERSION_NAME || '22.0',
+    apkUrl: process.env.APK_URL || '',
+    notes: splitNotes(process.env.APK_NOTES, [
+      'Bolinha flutuante: troca de música sem sair do jogo, com mini painel',
+      'BOOST de volume até 120%, mais alto que o normal',
+      'Configurações organizadas em cartões: som, bolinha, aparência e mais',
+      'Aviso de atualização com o que entrou e o que vem em breve',
+    ]),
+    comingSoon: splitNotes(process.env.APK_COMING_SOON, [
+      'Letra da música acompanhando na tela',
+      'Playlists pra montar do teu jeito',
+      'Mais efeitos na Caixa de Som',
+    ]),
+    published: false,
+  };
+}
+
 // ---------------------------------------------------------------- rotas
 
 async function handle(req, res) {
@@ -209,26 +276,91 @@ async function handle(req, res) {
   }
 
   if (method === 'GET' && p === '/version') {
-    const splitNotes = (v, fallback) => {
-      const list = String(v || '').split('|').map((s) => s.trim()).filter(Boolean);
-      return list.length ? list : fallback;
+    sendJson(res, 200, versionPayload());
+    return;
+  }
+
+  // APK da atualizacao publicada: download aberto (o DownloadManager
+  // do amigo baixa sem token, igual a um link direto).
+  if (method === 'GET' && (p === '/apk' || p === '/update.apk')) {
+    const pub = publishedUpdate();
+    if (!pub) return fail(res, 404, 'Nenhuma atualizacao publicada');
+    const stat = fs.statSync(UPDATE_APK);
+    const fileName = String(pub.fileName || 'Player-Musica-atualizacao.apk')
+      .replace(/[^\w.\- ]/g, '_');
+    res.writeHead(200, {
+      'Content-Type': 'application/vnd.android.package-archive',
+      'Content-Length': stat.size,
+      'Content-Disposition': 'attachment; filename="' + fileName + '"',
+      'Access-Control-Allow-Origin': '*',
+      'Cache-Control': 'no-store',
+    });
+    fs.createReadStream(UPDATE_APK).pipe(res);
+    return;
+  }
+
+  // Publicar atualizacao pelo app: SO a conta exclusiva (owner).
+  // Membro logado recebe 403; sem login, 401. O corpo e o APK cru e
+  // os dados do anuncio vem na query (versionCode, versionName,
+  // notes e comingSoon com um item por linha, filename).
+  if (method === 'POST' && p === '/admin/publish') {
+    const publisher = authUser(req);
+    if (!publisher) return fail(res, 401, 'Entra na tua conta primeiro');
+    if (publisher.role !== 'owner') {
+      return fail(res, 403, 'So a conta exclusiva publica atualizacao');
+    }
+    const versionCode = Number(url.searchParams.get('versionCode') || 0);
+    const versionName = String(url.searchParams.get('versionName') || '')
+      .trim().slice(0, 20);
+    if (!Number.isInteger(versionCode) || versionCode <= 0) {
+      return fail(res, 400, 'Codigo da versao invalido');
+    }
+    if (!versionName) return fail(res, 400, 'Escreve o nome da versao');
+    const declared = Number(req.headers['content-length'] || 0);
+    if (declared > MAX_APK_BYTES) {
+      return fail(res, 413, 'APK grande demais (maximo 50 MB)');
+    }
+    let buf;
+    try {
+      buf = await readBody(req, MAX_APK_BYTES);
+    } catch (e) {
+      return fail(res, 413, 'APK grande demais (maximo 50 MB)');
+    }
+    if (!buf.length) return fail(res, 400, 'Arquivo vazio');
+    // APK e um zip: precisa comecar com a assinatura PK.
+    if (buf.length < 4 || buf[0] !== 0x50 || buf[1] !== 0x4b
+        || buf[2] !== 0x03 || buf[3] !== 0x04) {
+      return fail(res, 400, 'Esse arquivo nao parece um APK');
+    }
+    const fileName = String(url.searchParams.get('filename')
+        || ('Player-Musica-Offline-v' + versionName + '.apk'))
+      .replace(/[^\w.\- ]/g, '_').slice(0, 160);
+    fs.mkdirSync(UPDATE_DIR, { recursive: true });
+    const tmpApk = UPDATE_APK + '.tmp';
+    fs.writeFileSync(tmpApk, buf);
+    fs.renameSync(tmpApk, UPDATE_APK);
+    data.update = {
+      versionCode,
+      versionName,
+      notes: splitList(url.searchParams.get('notes') || ''),
+      comingSoon: splitList(url.searchParams.get('comingSoon') || ''),
+      fileName: fileName.toLowerCase().endsWith('.apk')
+        ? fileName : fileName + '.apk',
+      size: buf.length,
+      publishedAt: Date.now(),
+      by: publisher.username,
     };
-    sendJson(res, 200, {
+    saveData();
+    console.log('Atualizacao publicada: versao ' + versionName
+      + ' (codigo ' + versionCode + ', ' + buf.length + ' bytes)');
+    sendJson(res, 201, {
       ok: true,
-      versionCode: Number(process.env.APK_VERSION_CODE || 22),
-      versionName: process.env.APK_VERSION_NAME || '22.0',
-      apkUrl: process.env.APK_URL || '',
-      notes: splitNotes(process.env.APK_NOTES, [
-        'Bolinha flutuante: troca de música sem sair do jogo, com mini painel',
-        'BOOST de volume até 120%, mais alto que o normal',
-        'Configurações organizadas em cartões: som, bolinha, aparência e mais',
-        'Aviso de atualização com o que entrou e o que vem em breve',
-      ]),
-      comingSoon: splitNotes(process.env.APK_COMING_SOON, [
-        'Letra da música acompanhando na tela',
-        'Playlists pra montar do teu jeito',
-        'Mais efeitos na Caixa de Som',
-      ]),
+      versionCode: data.update.versionCode,
+      versionName: data.update.versionName,
+      apkUrl: '/apk',
+      size: data.update.size,
+      notes: data.update.notes,
+      comingSoon: data.update.comingSoon,
     });
     return;
   }
