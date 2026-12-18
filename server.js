@@ -11,6 +11,7 @@
  *   OWNER_NAME    nome de exibicao da conta exclusiva
  *   OWNER_PASS    senha da conta exclusiva (defina no Render, nunca no codigo)
  *   APK_VERSION_CODE / APK_VERSION_NAME / APK_URL  atualizacao do app
+ *   APK_NOTES / APK_COMING_SOON  novidades e em breve (separados por |)
  */
 
 const http = require('node:http');
@@ -208,11 +209,26 @@ async function handle(req, res) {
   }
 
   if (method === 'GET' && p === '/version') {
+    const splitNotes = (v, fallback) => {
+      const list = String(v || '').split('|').map((s) => s.trim()).filter(Boolean);
+      return list.length ? list : fallback;
+    };
     sendJson(res, 200, {
       ok: true,
-      versionCode: Number(process.env.APK_VERSION_CODE || 20),
-      versionName: process.env.APK_VERSION_NAME || '20.0',
+      versionCode: Number(process.env.APK_VERSION_CODE || 22),
+      versionName: process.env.APK_VERSION_NAME || '22.0',
       apkUrl: process.env.APK_URL || '',
+      notes: splitNotes(process.env.APK_NOTES, [
+        'Bolinha flutuante: troca de música sem sair do jogo, com mini painel',
+        'BOOST de volume até 120%, mais alto que o normal',
+        'Configurações organizadas em cartões: som, bolinha, aparência e mais',
+        'Aviso de atualização com o que entrou e o que vem em breve',
+      ]),
+      comingSoon: splitNotes(process.env.APK_COMING_SOON, [
+        'Letra da música acompanhando na tela',
+        'Playlists pra montar do teu jeito',
+        'Mais efeitos na Caixa de Som',
+      ]),
     });
     return;
   }
