@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: player-musica-server
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /
+    envVars:
+      - key: NODE_VERSION
+        value: "20"
+      - key: DATA_FILE
+        value: data.json
+      - key: OWNER_USER
+        sync: false
+      - key: OWNER_NAME
+        sync: false
+      - key: OWNER_PASS
+        sync: false
+      - key: APK_VERSION_CODE
+        value: "20"
+      - key: APK_VERSION_NAME
+        value: "20.0"
+      - key: APK_URL
+        sync: false

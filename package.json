@@ -1,0 +1,1 @@
+{"description":"Servidor do Player de Musica: contas, amigos, DM, compartilhar musica e atualizacao. Node puro, sem dependencias.","engines":{"node":">=18"},"main":"server.js","name":"player-musica-server","private":true,"scripts":{"start":"node server.js","test":"node test-two-clients.js"},"version":"1.0.0"}
